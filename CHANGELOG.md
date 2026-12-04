@@ -38,6 +38,8 @@ what the next one holds.
   level's pass has stepped aside, as every other clear is.
 - **Conditional fragment-depth writes have a defined fallback.** A fragment that does not
   reach its own depth assignment keeps the rasterised depth, including translucent passes.
+- **Invalid entity normals and tangents fall back safely.** Non-finite squared lengths
+  no longer enter the normalisation step.
 - **Complementary no longer logs two shader errors when Distant Horizons' rendering is switched
   off.** With that mod installed and its rendering off, loading the pack could log
   `'dhProjection' : undeclared identifier` for its two far terrain programs, which nothing
