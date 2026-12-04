@@ -796,8 +796,18 @@ public final class DhLods {
 					+ "mod hands it to its own renderer; that mod's own per buffer render event "
 					+ "stays quiet for a half a pack draws, and still fires for one handed back");
 		} catch (ClassNotFoundException e) {
-			// The ordinary case: DH is simply not installed. Not worth a line above debug.
 			usable = false;
+			// DH not being installed is the ordinary case and not worth a line above debug. DH being
+			// installed without a class named here is not: that is a DH this was not written for, and
+			// a silent answer to it is a far terrain the pack never draws with nothing to say why.
+			if (present(DELAYED)) {
+				Vitrail.logger().warn("Distant Horizons is installed but has no {}, so its far "
+						+ "terrain cannot be taken over and that mod keeps drawing it with its own "
+						+ "shader; this version of Distant Horizons is not one this engine knows",
+						e.getMessage());
+			} else {
+				Vitrail.logger().debug("Distant Horizons is not installed: {}", e.getMessage());
+			}
 		} catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
 			usable = false;
 			Vitrail.logger().info("Distant Horizons is installed but not in a shape its far terrain "
