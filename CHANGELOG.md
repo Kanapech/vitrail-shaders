@@ -74,6 +74,11 @@ what the next one holds.
   coloured light flood fill is one: with coloured lights on, its compute was refused at load with
   `OpFunctionCall Argument ... does not match` and never ran. The image now keeps the declaration
   the pack wrote, as it does under Iris.
+- **The pack draws Distant Horizons 3.4's far terrain.** Distant Horizons 3.4 changed how its far
+  terrain reaches a renderer, and Vitrail no longer found it there, so under every pack the far
+  terrain kept Distant Horizons' own look and nothing in the log said why. It is now taken over
+  through the road 3.4 publishes for it, and 3.2 is served as before. Distant Horizons rebuilds
+  its far terrain once when a pack takes it over and once when shaders are turned off.
 
 ## 0.13.0-beta
 

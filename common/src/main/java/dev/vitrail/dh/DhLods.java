@@ -8,6 +8,11 @@ import dev.vitrail.Vitrail;
 import com.mojang.blaze3d.GpuDeviceLossException;
 import com.mojang.blaze3d.buffers.GpuBuffer;
 
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.TypeKind;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.ConstantDescs;
+import java.lang.constant.MethodTypeDesc;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
@@ -15,6 +20,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -42,6 +48,22 @@ import java.util.List;
  * format DH built them with already carries the two attributes it added for Iris. Standing in that
  * one place reaches the geometry without reaching for anything DH draws it with.
  * <p>
+ * <strong>From 3.4 on the interface is published, and it is no longer read out of a field.</strong>
+ * {@code IDhApiTerrainRenderer} replaced the internal one, and {@code LodRenderer} asks the frame's
+ * render definition for it on every pass ({@code RenderParam.renderDefinition.getTerrainRenderer()}),
+ * the definition itself coming out of DH's override injector every frame. Blaze's definition answers
+ * with a {@code static final}, so there is nothing left to write over: what is substituted instead is
+ * the definition, through {@code DhApi.overrides}, which is the road DH publishes for it. The
+ * definition is an abstract class, and a {@link Proxy} cannot stand in for one, so
+ * {@link #defineDefinition} writes a subclass at runtime that hands every question to DH's own
+ * definition but two: the terrain renderer, which is the proxy, and the vertex format, which is
+ * the 16 byte one {@code render/DistantMesh} declares rather than Blaze's 24 byte one with the
+ * texture offset on its end. The cost of standing there is a rebuild: DH holds each container to the
+ * definition that built it ({@code LodBufferContainer.isIncompatibleWith}), so the far terrain is
+ * rebuilt once when this engine takes it and once when it hands it back. The opaque half also
+ * arrives in two passes there, {@code OPAQUE} and {@code OPAQUE_WITHOUT_SSAO}, and is taken whole
+ * on the first and acknowledged on the second.
+ * <p>
  * Everything is by name, for the reason {@link DhDepth} gives in full: DH is not a dependency this
  * can be built against, and tying the repository to one jar on one machine is worse than a
  * reflective road that stays quiet on a DH which cannot answer it. Nothing here throws into a frame.
@@ -50,9 +72,38 @@ import java.util.List;
  */
 public final class DhLods {
 
-	/** The interface with the one method, and the one thing this class stands in for. */
+	/** The interface with the one method, and the one thing this class stands in for, up to 3.3. */
 	private static final String TERRAIN_RENDERER =
 			"com.seibel.distanthorizons.core.wrapperInterfaces.render.renderPass.IDhTerrainRenderer";
+
+	/** The same interface as DH publishes it from 3.4 on, which is how a 3.4 is told apart. */
+	private static final String API_TERRAIN_RENDERER =
+			"com.seibel.distanthorizons.api.interfaces.render.renderDef.IDhApiTerrainRenderer";
+
+	/** What hands that renderer out from 3.4 on, and what this engine binds in DH's place. */
+	private static final String RENDER_DEFINITION =
+			"com.seibel.distanthorizons.api.interfaces.render.renderDef.AbstractDhApiRenderDefinition";
+
+	private static final String OVERRIDEABLE =
+			"com.seibel.distanthorizons.api.interfaces.override.IDhApiOverrideable";
+
+	private static final String API = "com.seibel.distanthorizons.api.DhApi";
+
+	/**
+	 * The format asked of DH from 3.4 on: the six elements {@code render/DistantMesh} declares, in 16
+	 * bytes, which is the abstract definition's own default. Blaze's
+	 * {@code POS_META_COLOR_MATERIAL_NORMAL_TEXTURE_OFFSET} writes the same 16 and eight more behind
+	 * them, which {@link #checkStride} would turn away.
+	 */
+	private static final String VERTEX_FORMAT =
+			"com.seibel.distanthorizons.api.enums.rendering.EDhApiTerrainVertexFormat";
+	private static final String NARROW_FORMAT = "POS_META_COLOR_MATERIAL_NORMAL_TEXTURE";
+
+	private static final String TERRAIN_CONTAINER = "com.seibel.distanthorizons.api.interfaces."
+			+ "render.renderDef.objects.IDhApiTerrainBufferContainer";
+
+	private static final String READ_ONLY_LIST =
+			"com.seibel.distanthorizons.api.objects.util.IDhApiReadOnlyList";
 
 	/** The renderer that reads that interface out of the injector, once, and keeps it in a field. */
 	private static final String LOD_RENDERER =
@@ -139,12 +190,53 @@ public final class DhLods {
 	/** What stands in its place, kept so that a frame can tell whether it is still standing. */
 	private static Object substitute;
 
+	/** Whether DH is a 3.4 or later, which decides which of the two roads below is walked. */
+	private static boolean api;
+
+	/** Up to 3.3: the renderer that keeps the interface in a field, and that field. */
 	private static Object lodRenderer;
 	private static Field rendererField;
 
-	private static Field opaqueBuffersField;
-	private static Field translucentBuffersField;
-	private static Field cornerField;
+	/**
+	 * From 3.4: DH's override injector, the three of its members this walks, and the type the
+	 * definition is bound under.
+	 */
+	private static Object overrides;
+	private static Method overrideGet;
+	private static Method overrideBind;
+	private static Method overrideUnbind;
+	private static Class<?> definitionType;
+
+	/** The constructor of the definition {@link #defineDefinition} wrote, and what it is handed. */
+	private static MethodHandle definitionMaker;
+	private static Object narrowFormat;
+	private static int priority;
+
+	/** The definition bound in front of DH's own while this engine stands there. */
+	private static Object definition;
+
+	/**
+	 * Whether the opaque half of this frame was drawn here, which is what the 3.4 pass that carries
+	 * the rest of it ({@code OPAQUE_WITHOUT_SSAO}) is answered with: taken with it or handed to DH
+	 * with it, never split between the two.
+	 */
+	private static boolean opaqueTaken;
+
+	/**
+	 * The road from a container to its arrays, its corner and the corner's three coordinates. Handles
+	 * of one shape whichever DH it is, fields up to 3.3 and the published getters from 3.4, so that
+	 * the walk below reads one way. {@link #unshadedBuffers} is 3.4's third array, the opaque geometry
+	 * DH keeps out of its ambient occlusion, and null before it.
+	 */
+	private static MethodHandle opaqueBuffers;
+	private static MethodHandle translucentBuffers;
+	private static MethodHandle unshadedBuffers;
+	private static MethodHandle corner;
+	private static MethodHandle cornerX;
+	private static MethodHandle cornerY;
+	private static MethodHandle cornerZ;
+
+	private static Class<?> wrapperType;
 	private static Field vertexBufferField;
 	private static Method indexBufferMethod;
 	private static Field indexCountField;
@@ -168,10 +260,6 @@ public final class DhLods {
 	 * objects a section a half removed and nothing else moved.
 	 */
 	private static MethodHandle setGet;
-
-	private static Method cornerX;
-	private static Method cornerY;
-	private static Method cornerZ;
 
 	/** Said once a session, of the first pass that came through here carrying anything. */
 	private static boolean reported;
@@ -289,17 +377,8 @@ public final class DhLods {
 				return;
 			}
 
-			Object standing = rendererField.get(lodRenderer);
-			if (standing != substitute) {
-				// Null while DH has not bound its renderers yet, which is every frame before the
-				// first one it draws. Keeping null would lose DH's own renderer for good, so the
-				// substitution waits for something to fall back on.
-				if (standing == null) {
-					return;
-				}
-
-				original = standing;
-				rendererField.set(lodRenderer, substitute);
+			if (api ? !bindDefinition() : !swapRenderer()) {
+				return;
 			}
 
 			// After the substitution and never instead of it: what it holds off is a cost, so a
@@ -308,9 +387,91 @@ public final class DhLods {
 			mute();
 		} catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
 			usable = false;
+			// Whatever did take is handed back with it, a definition bound in front of DH's above
+			// all: left there, it would keep DH's far terrain in this engine's vertex for the session.
+			restore();
 			Vitrail.logger().warn("Distant Horizons' far terrain cannot be taken over, so that mod "
 					+ "keeps drawing it with its own shader for the rest of this session", e);
 		}
+	}
+
+	/**
+	 * Up to 3.3: writes the proxy over the renderer DH keeps in its field.
+	 *
+	 * @return whether the proxy stands, false while DH has not bound its renderers yet
+	 */
+	private static boolean swapRenderer() throws ReflectiveOperationException {
+		Object standing = rendererField.get(lodRenderer);
+		if (standing != substitute) {
+			// Null while DH has not bound its renderers yet, which is every frame before the
+			// first one it draws. Keeping null would lose DH's own renderer for good, so the
+			// substitution waits for something to fall back on.
+			if (standing == null) {
+				return false;
+			}
+
+			original = standing;
+			rendererField.set(lodRenderer, substitute);
+		}
+
+		return true;
+	}
+
+	/**
+	 * From 3.4: binds a definition in front of DH's own, the first time and never again while it
+	 * stands. Asked of the injector every frame all the same, because that is what DH asks too: a
+	 * definition that stopped being the one handed out is a far terrain this engine no longer sees.
+	 *
+	 * @return whether this engine's definition is the one DH draws with, false while DH has bound
+	 *         none of its own yet
+	 */
+	private static boolean bindDefinition() throws ReflectiveOperationException {
+		Object standing = overrideGet.invoke(overrides, definitionType);
+		if (standing == definition && definition != null) {
+			return true;
+		}
+
+		if (standing == null) {
+			return false;
+		}
+
+		if (definition != null) {
+			// Something outranked it after it was bound. Rebinding would only fight it, so the far
+			// terrain goes back to DH and stays there, which is what install's catch says.
+			throw new IllegalStateException("another render definition, " + standing.getClass().getName()
+					+ ", now outranks this engine's in Distant Horizons' override injector");
+		}
+
+		// Whatever already holds this engine's priority is another mod's, and a bind would put it
+		// out without a word; the far terrain is left to that one instead.
+		Object holder = overrideGet.getDeclaringClass().getMethod("get", Class.class, int.class)
+				.invoke(overrides, definitionType, priority);
+		if (holder != null && holder != standing) {
+			throw new IllegalStateException("override priority " + priority + " is already held by "
+					+ holder.getClass().getName());
+		}
+
+		Object terrain = definitionType.getMethod("getTerrainRenderer").invoke(standing);
+		if (terrain == null) {
+			return false;
+		}
+
+		Object made;
+		try {
+			made = definitionMaker.invoke(standing, substitute, narrowFormat, priority);
+		} catch (RuntimeException | Error e) {
+			throw e;
+		} catch (Throwable e) {
+			throw new InvocationTargetException(e);
+		}
+
+		original = terrain;
+		overrideBind.invoke(overrides, definitionType, made);
+		definition = made;
+		Vitrail.logger().info("Distant Horizons draws with this engine's render definition in front of "
+				+ "its own, so it rebuilds its far terrain once in a {} byte vertex", DistantMesh.STRIDE);
+
+		return true;
 	}
 
 	/**
@@ -597,12 +758,17 @@ public final class DhLods {
 		resolved = true;
 
 		try {
-			Class<?> rendererType = Class.forName(TERRAIN_RENDERER);
-			Class<?> lodRendererType = Class.forName(LOD_RENDERER);
+			api = present(API_TERRAIN_RENDERER);
+			Class<?> rendererType = Class.forName(api ? API_TERRAIN_RENDERER : TERRAIN_RENDERER);
 
-			lodRenderer = lodRendererType.getField("INSTANCE").get(null);
-			rendererField = lodRendererType.getDeclaredField("terrainRenderer");
-			rendererField.setAccessible(true);
+			if (api) {
+				resolveDefinition(rendererType);
+			} else {
+				Class<?> lodRendererType = Class.forName(LOD_RENDERER);
+				lodRenderer = lodRendererType.getField("INSTANCE").get(null);
+				rendererField = lodRendererType.getDeclaredField("terrainRenderer");
+				rendererField.setAccessible(true);
+			}
 
 			// The switch is published API, so the road to it is short: the delayed holder and the
 			// one setter on the proxy's interface.
@@ -639,6 +805,141 @@ public final class DhLods {
 		}
 	}
 
+	/** Whether DH has a class by this name, asked without loading it any further than that. */
+	private static boolean present(String name) {
+		try {
+			Class.forName(name, false, DhLods.class.getClassLoader());
+			return true;
+		} catch (ClassNotFoundException | LinkageError e) {
+			return false;
+		}
+	}
+
+	/**
+	 * From 3.4: opens the road to DH's override injector and writes the definition that is bound
+	 * through it. Nothing is bound here: DH has not bound its own definition yet this early, and the
+	 * one written here wraps whichever it does bind.
+	 */
+	private static void resolveDefinition(Class<?> rendererType) throws ReflectiveOperationException {
+		definitionType = Class.forName(RENDER_DEFINITION);
+		Class<?> overrideable = Class.forName(OVERRIDEABLE);
+
+		Field field = Class.forName(API).getField("overrides");
+		overrides = field.get(null);
+		if (overrides == null) {
+			throw new IllegalStateException("DhApi.overrides is not set");
+		}
+
+		Class<?> injector = field.getType();
+		overrideGet = injector.getMethod("get", Class.class);
+		overrideBind = injector.getMethod("bind", Class.class, overrideable);
+		overrideUnbind = injector.getMethod("unbind", Class.class, overrideable);
+		priority = injector.getField("DEFAULT_NON_CORE_OVERRIDE_PRIORITY").getInt(null);
+
+		Class<?> formatType = Class.forName(VERTEX_FORMAT);
+		narrowFormat = formatType.getField(NARROW_FORMAT).get(null);
+		Object width = formatType.getField("bytesPerVertex").get(narrowFormat);
+		if (!Integer.valueOf(DistantMesh.STRIDE).equals(width)) {
+			throw new IllegalStateException(NARROW_FORMAT + " is " + width + " bytes a vertex where "
+					+ "this engine's format declares " + DistantMesh.STRIDE);
+		}
+
+		definitionMaker = defineDefinition(definitionType, rendererType, formatType);
+	}
+
+	/**
+	 * Writes, at runtime, a subclass of DH's render definition that hands every question to the
+	 * definition it is built around, except the three it answers itself: the terrain renderer, the
+	 * vertex format and the override priority.
+	 * <p>
+	 * Written as bytes because there is no other way to subclass a class this cannot be compiled
+	 * against: a {@link Proxy} only implements interfaces. Defined as a hidden class beside this one,
+	 * in this class loader, which sees DH's the way every reflective read here does. Every method it
+	 * hands on is the definition's own public one, so a DH that adds one is served by the same loop;
+	 * what this refuses is an abstract one it cannot see, which would leave the subclass unfinished.
+	 *
+	 * @return the subclass's constructor, as {@code (definition, terrain, format, priority)}
+	 */
+	private static MethodHandle defineDefinition(Class<?> parentType, Class<?> terrainType,
+			Class<?> formatType) throws ReflectiveOperationException {
+		for (Class<?> one = parentType; one != null; one = one.getSuperclass()) {
+			for (Method method : one.getDeclaredMethods()) {
+				if (Modifier.isAbstract(method.getModifiers()) && !Modifier.isPublic(method.getModifiers())) {
+					throw new IllegalStateException("the render definition declares an abstract "
+							+ "method this engine cannot see: " + method);
+				}
+			}
+		}
+
+		DhLods.class.getModule().addReads(parentType.getModule());
+
+		ClassDesc self = ClassDesc.of(DhLods.class.getPackageName(), "DhLodsDefinition");
+		ClassDesc parent = describe(parentType);
+		ClassDesc terrain = describe(terrainType);
+		ClassDesc format = describe(formatType);
+		int hidden = ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL;
+
+		byte[] bytes = ClassFile.of().build(self, type -> {
+			type.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL | ClassFile.ACC_SYNTHETIC);
+			type.withSuperclass(parent);
+			type.withField("delegate", parent, hidden);
+			type.withField("terrain", terrain, hidden);
+			type.withField("format", format, hidden);
+			type.withField("priority", ConstantDescs.CD_int, hidden);
+
+			type.withMethodBody(ConstantDescs.INIT_NAME, MethodTypeDesc.of(ConstantDescs.CD_void,
+					parent, terrain, format, ConstantDescs.CD_int), ClassFile.ACC_PUBLIC, code -> code
+							.aload(0).invokespecial(parent, ConstantDescs.INIT_NAME, ConstantDescs.MTD_void)
+							.aload(0).aload(1).putfield(self, "delegate", parent)
+							.aload(0).aload(2).putfield(self, "terrain", terrain)
+							.aload(0).aload(3).putfield(self, "format", format)
+							.aload(0).iload(4).putfield(self, "priority", ConstantDescs.CD_int)
+							.return_());
+
+			for (Method method : parentType.getMethods()) {
+				int modifiers = method.getModifiers();
+				if (method.getDeclaringClass() == Object.class || Modifier.isStatic(modifiers)
+						|| Modifier.isFinal(modifiers)) {
+					continue;
+				}
+
+				ClassDesc[] parameters = Arrays.stream(method.getParameterTypes()).map(DhLods::describe)
+						.toArray(ClassDesc[]::new);
+				MethodTypeDesc signature = MethodTypeDesc.of(describe(method.getReturnType()), parameters);
+				String name = method.getName();
+
+				type.withMethodBody(name, signature, ClassFile.ACC_PUBLIC, code -> {
+					if (parameters.length == 0 && "getTerrainRenderer".equals(name)) {
+						code.aload(0).getfield(self, "terrain", terrain).areturn();
+					} else if (parameters.length == 0 && "getTerrainVertexFormat".equals(name)) {
+						code.aload(0).getfield(self, "format", format).areturn();
+					} else if (parameters.length == 0 && "getPriority".equals(name)) {
+						code.aload(0).getfield(self, "priority", ConstantDescs.CD_int).ireturn();
+					} else {
+						code.aload(0).getfield(self, "delegate", parent);
+						int slot = 1;
+						for (Class<?> parameter : method.getParameterTypes()) {
+							TypeKind kind = TypeKind.from(parameter);
+							code.loadLocal(kind, slot);
+							slot += kind.slotSize();
+						}
+						code.invokevirtual(parent, name, signature);
+						code.return_(TypeKind.from(method.getReturnType()));
+					}
+				});
+			}
+		});
+
+		MethodHandles.Lookup made = MethodHandles.lookup().defineHiddenClass(bytes, true);
+		return made.findConstructor(made.lookupClass(),
+				MethodType.methodType(void.class, parentType, terrainType, formatType, int.class));
+	}
+
+	private static ClassDesc describe(Class<?> type) {
+		return type.describeConstable().orElseThrow(
+				() -> new IllegalStateException(type + " has no nominal descriptor"));
+	}
+
 	/**
 	 * Opens the road from one container down to the buffers under it. Every member of it is public in
 	 * DH; what is not published is which wrapper the buffers arrive in, since that is the backend's
@@ -646,16 +947,41 @@ public final class DhLods {
 	 * to draw.
 	 */
 	private static void resolveGeometry() throws ReflectiveOperationException {
-		Class<?> container = Class.forName(BUFFER_CONTAINER);
-		opaqueBuffersField = container.getField("vboOpaqueWrappers");
-		translucentBuffersField = container.getField("vboTransparentWrappers");
-		cornerField = container.getField("minCornerBlockPos");
+		MethodHandles.Lookup lookup = MethodHandles.publicLookup();
+		MethodType reader = MethodType.methodType(Object.class, Object.class);
+		MethodType coordinate = MethodType.methodType(int.class, Object.class);
 
-		cornerX = cornerField.getType().getMethod("getX");
-		cornerY = cornerField.getType().getMethod("getY");
-		cornerZ = cornerField.getType().getMethod("getZ");
+		if (api) {
+			Class<?> container = Class.forName(TERRAIN_CONTAINER);
+			opaqueBuffers = lookup.unreflect(container.getMethod("getVboOpaqueWrappers")).asType(reader);
+			translucentBuffers = lookup.unreflect(container.getMethod("getVboTransparentWrappers"))
+					.asType(reader);
+			unshadedBuffers = lookup.unreflect(container.getMethod("getVboWithoutSsaoWrappers"))
+					.asType(reader);
 
-		Class<?> set = Class.forName(SORTED_SET);
+			Method cornerGetter = container.getMethod("getMinCornerBlockPos");
+			corner = lookup.unreflect(cornerGetter).asType(reader);
+			Class<?> vector = cornerGetter.getReturnType();
+			cornerX = lookup.unreflectGetter(vector.getField("x")).asType(coordinate);
+			cornerY = lookup.unreflectGetter(vector.getField("y")).asType(coordinate);
+			cornerZ = lookup.unreflectGetter(vector.getField("z")).asType(coordinate);
+		} else {
+			Class<?> container = Class.forName(BUFFER_CONTAINER);
+			opaqueBuffers = lookup.unreflectGetter(container.getField("vboOpaqueWrappers")).asType(reader);
+			translucentBuffers = lookup.unreflectGetter(container.getField("vboTransparentWrappers"))
+					.asType(reader);
+			unshadedBuffers = null;
+
+			Field cornerField = container.getField("minCornerBlockPos");
+			corner = lookup.unreflectGetter(cornerField).asType(reader);
+			cornerX = lookup.unreflect(cornerField.getType().getMethod("getX")).asType(coordinate);
+			cornerY = lookup.unreflect(cornerField.getType().getMethod("getY")).asType(coordinate);
+			cornerZ = lookup.unreflect(cornerField.getType().getMethod("getZ")).asType(coordinate);
+		}
+
+		// What the containers arrive in: DH's own set up to 3.3, and the read-only list it publishes
+		// from 3.4, which that same set implements.
+		Class<?> set = Class.forName(api ? READ_ONLY_LIST : SORTED_SET);
 		setSize = set.getMethod("size");
 		// Widened to the types the walk really holds, an Object and an int, so that invokeExact
 		// there matches without a cast either side of it.
@@ -663,6 +989,7 @@ public final class DhLods {
 				.asType(MethodType.methodType(Object.class, Object.class, int.class));
 
 		Class<?> wrapper = Class.forName(BUFFER_WRAPPER);
+		wrapperType = wrapper;
 		vertexBufferField = wrapper.getField("vertexGpuBuffer");
 		indexBufferMethod = wrapper.getMethod("getIndexGpuBuffer");
 		indexCountField = wrapper.getField("indexCount");
@@ -675,20 +1002,48 @@ public final class DhLods {
 
 		@Override
 		public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-			if (usable && "render".equals(method.getName()) && args != null && args.length == 4) {
-				boolean opaque = (Boolean) args[1];
+			// Up to 3.3: (parameters, opaque, set, profiler). From 3.4: (parameters, pass, list).
+			boolean pass = usable && "render".equals(method.getName()) && args != null
+					&& args.length == (api ? 3 : 4);
+			Boolean opaque = null;
+			if (pass && api) {
+				switch (((Enum<?>) args[1]).name()) {
+					case "OPAQUE" -> opaque = Boolean.TRUE;
+					case "TRANSPARENT" -> opaque = Boolean.FALSE;
+					case "OPAQUE_WITHOUT_SSAO" -> {
+						// The rest of the opaque half, which the OPAQUE pass of this frame already read
+						// and drew with its own: drawn twice it would be lit twice, and drawn by DH
+						// beside the pack's it would be lit by both engines.
+						if (opaqueTaken) {
+							return null;
+						}
+					}
+					default -> {
+						// A pass this was not written for goes to DH as it is.
+					}
+				}
+			} else if (pass) {
+				opaque = (Boolean) args[1];
+			}
+
+			if (opaque != null) {
 				try {
 					List<Section> sections = sections(args[2], opaque);
 					report(sections, opaque);
 					// Drawn by the pack, or handed straight back to DH below. There is no third answer
 					// and no half of one: a pass this engine records and then lets DH record again
 					// would draw the far terrain twice, once lit by each engine.
-					if (DistantDraw.draw(opaque, sections)) {
+					boolean drawn = DistantDraw.draw(opaque, sections);
+					if (opaque) {
+						opaqueTaken = drawn;
+					}
+					if (drawn) {
 						return null;
 					}
 				} catch (GpuDeviceLossException e) {
 					throw e;
 				} catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+					opaqueTaken = false;
 					usable = false;
 					// Handed back for good and not merely stopped: this proxy stands in front of DH's
 					// own renderer, so a failure that left it standing would go on paying for a
@@ -736,12 +1091,23 @@ public final class DhLods {
 	 */
 	private static void restore() {
 		try {
-			rendererField.set(lodRenderer, original);
+			if (api) {
+				// Unbound rather than overwritten: the injector hands DH's own definition back out
+				// the moment this one is gone, and DH rebuilds its far terrain in its own vertex.
+				if (definition != null) {
+					overrideUnbind.invoke(overrides, definitionType, definition);
+				}
+			} else if (original != null) {
+				rendererField.set(lodRenderer, original);
+			}
 		} catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
 			// Nothing left to try: the field that was written once cannot be written back. Said at
 			// debug alone, the line that brought us here having already told the reader what is lost.
 			Vitrail.logger().debug("Distant Horizons' own far terrain renderer cannot be put back", e);
 		}
+
+		definition = null;
+		opaqueTaken = false;
 
 		// And its own frame order with it, so a DH handed back draws exactly as it does where this
 		// engine does not stand in the way. Iris clears the same switch when it stops overriding
@@ -909,45 +1275,34 @@ public final class DhLods {
 		// thousands of sections.
 		List<Piece> pieces = new ArrayList<>();
 
-		for (int index = 0; index < count; index++) {
-			Object one = containers[index];
-			Object[] wrappers =
-					(Object[]) (opaque ? opaqueBuffersField : translucentBuffersField).get(one);
-			if (wrappers == null) {
-				continue;
-			}
+		try {
+			for (int index = 0; index < count; index++) {
+				Object one = containers[index];
 
-			pieces.clear();
-			for (Object wrapper : wrappers) {
-				if (wrapper == null || !uploadedField.getBoolean(wrapper)) {
-					continue;
+				pieces.clear();
+				// Cast through Object: invokeExact takes its return type from the cast written against
+				// it, and the handles answer Object, not Object[].
+				collect((Object[]) (Object) (opaque ? opaqueBuffers : translucentBuffers).invokeExact(one),
+						pieces);
+				// From 3.4 the opaque half is two arrays, the second being what DH keeps out of its own
+				// ambient occlusion, which this engine does not draw anyway.
+				if (opaque && unshadedBuffers != null) {
+					collect((Object[]) (Object) unshadedBuffers.invokeExact(one), pieces);
 				}
 
-				// Asked once and kept: the read below it is reflective like every other here, and it
-				// answered the same number twice for every buffer of every section of every frame so
-				// that one check could have it on the one frame a session where it looks.
-				int written = vertexCountField.getInt(wrapper);
-				if (written <= 0) {
-					continue;
-				}
-
-				Object vertices = vertexBufferField.get(wrapper);
-				Object indices = indexBufferMethod.invoke(wrapper);
-				if (vertices instanceof GpuBuffer vertexBuffer
-						&& indices instanceof GpuBuffer indexBuffer
-						&& !vertexBuffer.isClosed()) {
-					checkStride(vertexBuffer, written);
-					pieces.add(new Piece(vertexBuffer, indexBuffer, indexCountField.getInt(wrapper)));
+				if (!pieces.isEmpty()) {
+					Object at = (Object) corner.invokeExact(one);
+					// Handed the working list, not a copy of it: the record's own constructor copies,
+					// so copying here made the same array twice.
+					sections.add(new Section((int) cornerX.invokeExact(at), (int) cornerY.invokeExact(at),
+							(int) cornerZ.invokeExact(at), pieces));
 				}
 			}
-
-			if (!pieces.isEmpty()) {
-				Object corner = cornerField.get(one);
-				// Handed the working list, not a copy of it: the record's own constructor copies, so
-				// copying here made the same array twice.
-				sections.add(new Section((Integer) cornerX.invoke(corner),
-						(Integer) cornerY.invoke(corner), (Integer) cornerZ.invoke(corner), pieces));
-			}
+		} catch (ReflectiveOperationException | RuntimeException | Error e) {
+			throw e;
+		} catch (Throwable e) {
+			// The road nothing walks, for the reason moved gives.
+			throw new InvocationTargetException(e);
 		}
 
 		// Counted where it is really built, which is what makes the count worth reading: a frame that
@@ -960,6 +1315,39 @@ public final class DhLods {
 		// same list answer several frames: {@code DistantDraw} keeps it for the light's own stage at
 		// the tail of the frame and puts a fresh one in its place.
 		return sections;
+	}
+
+	/** Every uploaded buffer of one of a container's arrays that holds anything, onto pieces. */
+	private static void collect(Object[] wrappers, List<Piece> pieces)
+			throws ReflectiveOperationException {
+		if (wrappers == null) {
+			return;
+		}
+
+		for (Object wrapper : wrappers) {
+			// Anything but the Blaze wrapper is another backend's, and reads as nothing to draw.
+			if (wrapper == null || !wrapperType.isInstance(wrapper)
+					|| !uploadedField.getBoolean(wrapper)) {
+				continue;
+			}
+
+			// Asked once and kept: the read below it is reflective like every other here, and it
+			// answered the same number twice for every buffer of every section of every frame so
+			// that one check could have it on the one frame a session where it looks.
+			int written = vertexCountField.getInt(wrapper);
+			if (written <= 0) {
+				continue;
+			}
+
+			Object vertices = vertexBufferField.get(wrapper);
+			Object indices = indexBufferMethod.invoke(wrapper);
+			if (vertices instanceof GpuBuffer vertexBuffer
+					&& indices instanceof GpuBuffer indexBuffer
+					&& !vertexBuffer.isClosed()) {
+				checkStride(vertexBuffer, written);
+				pieces.add(new Piece(vertexBuffer, indexBuffer, indexCountField.getInt(wrapper)));
+			}
+		}
 	}
 
 	/** Says once what the far terrain really holds, which is what tells a reader it is reachable. */
