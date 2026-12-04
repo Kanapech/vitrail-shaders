@@ -78,7 +78,9 @@ what the next one holds.
   terrain reaches a renderer, and Vitrail no longer found it there, so under every pack the far
   terrain kept Distant Horizons' own look and nothing in the log said why. It is now taken over
   through the road 3.4 publishes for it, and 3.2 is served as before. Distant Horizons rebuilds
-  its far terrain once when a pack takes it over and once when shaders are turned off.
+  its far terrain once when a pack takes it over and once when shaders are turned off. Reloading
+  the pack or changing one of its settings rebuilds nothing: Vitrail keeps its hold for ten
+  seconds after a pack lets go, and hands it back only when shaders stay off.
 
 ## 0.13.0-beta
 

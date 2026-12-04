@@ -223,6 +223,19 @@ public final class DhLods {
 	private static boolean opaqueTaken;
 
 	/**
+	 * How long a 3.4 definition outlives the pack that bound it, which is what a pack reload is
+	 * given to bind it again without DH rebuilding its far terrain twice in between.
+	 */
+	private static final long GRACE_NANOS = 10_000_000_000L;
+
+	/**
+	 * Whether the chain has released while the definition is still bound, and since when. Written
+	 * and read on the render thread alone, by handBack, install and the proxy.
+	 */
+	private static boolean released;
+	private static long releasedAt;
+
+	/**
 	 * The road from a container to its arrays, its corner and the corner's three coordinates. Handles
 	 * of one shape whichever DH it is, fields up to 3.3 and the published getters from 3.4, so that
 	 * the walk below reads one way. {@link #unshadedBuffers} is 3.4's third array, the opaque geometry
@@ -354,6 +367,11 @@ public final class DhLods {
 		if (!usable) {
 			return;
 		}
+
+		// A pack is drawn again inside the grace handBack left the 3.4 definition, so the one still
+		// bound is taken back as it stands and DH rebuilds nothing. The switches it handed back are
+		// thrown again below, as they are on any first frame.
+		released = false;
 
 		// Nothing of DH's held across a frame DH did not draw, for the reason the drawn field
 		// gives. This line stands between the two halves of a frame rather than after both, that
@@ -1012,8 +1030,17 @@ public final class DhLods {
 
 		@Override
 		public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+			// Released by handBack and not taken again by a pack since: every pass goes to DH as it
+			// is, and the definition is unbound once the grace has run out.
+			if (released && System.nanoTime() - releasedAt > GRACE_NANOS) {
+				restore();
+				Vitrail.logger().info("No pack has drawn Distant Horizons' far terrain for {} s, so "
+						+ "that mod has its own render definition back and rebuilds in its own vertex",
+						GRACE_NANOS / 1_000_000_000L);
+			}
+
 			// Up to 3.3: (parameters, opaque, set, profiler). From 3.4: (parameters, pass, list).
-			boolean pass = usable && "render".equals(method.getName()) && args != null
+			boolean pass = usable && !released && "render".equals(method.getName()) && args != null
 					&& args.length == (api ? 3 : 4);
 			Boolean opaque = null;
 			if (pass && api) {
@@ -1086,12 +1113,26 @@ public final class DhLods {
 	 * <p>
 	 * DH's clouds go back to the player here too, and whether or not the far terrain was ever taken:
 	 * the pack's word about them stood on its own.
+	 * <p>
+	 * <strong>From 3.4 the definition stays bound for {@link #GRACE_NANOS} after this.</strong>
+	 * Unbinding it costs DH a rebuild of its whole far terrain, and binding it again costs another,
+	 * and a pack reload, a settings change in the pack screen among them, releases the chain and
+	 * builds it again a moment later. So the switches go back now and the definition goes back only
+	 * once no pack has asked for it for that long, which the proxy checks on DH's own frames: DH
+	 * keeps calling it, the definition being still bound, and it hands every pass in between
+	 * straight to DH's own renderer.
 	 */
 	public static void handBack() {
 		clouds(false);
 
 		if (substitute != null && original != null) {
-			restore();
+			if (api && definition != null) {
+				releasedAt = System.nanoTime();
+				released = true;
+				handBackSwitches();
+			} else {
+				restore();
+			}
 		}
 	}
 
@@ -1100,6 +1141,7 @@ public final class DhLods {
 	 * terrain it has stopped being able to serve.
 	 */
 	private static void restore() {
+		released = false;
 		try {
 			if (api) {
 				// Unbound rather than overwritten: the injector hands DH's own definition back out
@@ -1119,6 +1161,15 @@ public final class DhLods {
 		definition = null;
 		opaqueTaken = false;
 
+		handBackSwitches();
+	}
+
+	/**
+	 * Hands back what this engine set on DH beside its renderer: the deferred-water switch, the two
+	 * post passes and the reading of its listing. Shared by {@link #restore} and by the 3.4
+	 * {@link #handBack}, which keeps the definition bound a while longer and nothing else.
+	 */
+	private static void handBackSwitches() {
 		// And its own frame order with it, so a DH handed back draws exactly as it does where this
 		// engine does not stand in the way. Iris clears the same switch when it stops overriding
 		// (compat/dh/LodRendererEvents.java:92 setting it from a live condition).
