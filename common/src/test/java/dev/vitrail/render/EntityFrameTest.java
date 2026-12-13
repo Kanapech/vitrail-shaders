@@ -35,7 +35,7 @@ class EntityFrameTest {
 	 * out again so that no second copy of the arithmetic lives here to drift from the first: a change
 	 * to the arithmetic that is meant writes its new digest here.
 	 */
-	private static final long WORDS = 0xCE76690FCB1B54D0L;
+	private static final long WORDS = 0x55C2590C2300558DL;
 
 	@Test
 	void everyMethodInlines() throws IOException {
