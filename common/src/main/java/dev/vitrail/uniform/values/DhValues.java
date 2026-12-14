@@ -41,5 +41,15 @@ public final class DhValues {
 		builder.add("dhFarPlane", UniformShape.FLOAT, (world, out) -> out.set(world.dhFarPlane()));
 		builder.add("dhRenderDistance", UniformShape.INT,
 				(world, out) -> out.set(world.dhRenderDistance()));
+
+		// The model-view pair, which was never registered at all: every pass that reads it took
+		// zeroes, and the water the far terrain takeover draws with them collapsed onto w = 0 and
+		// smeared in bands across the horizon, the entity and shadow passes reading the same zeroes
+		// for what their water reflects. Iris hands DH's own renderer matrices here; the takeover
+		// stands LODs in world space, so the camera's pair is the matrix Iris's are in substance,
+		// and gbufferModelView is the camera's answer the of_ModelViewMatrix family is built from.
+		builder.add("dhModelView", UniformShape.MAT4, (world, out) -> out.set(world.gbufferModelView()));
+		builder.add("dhModelViewInverse", UniformShape.MAT4,
+				(world, out) -> out.set(world.gbufferModelViewInverse()));
 	}
 }
