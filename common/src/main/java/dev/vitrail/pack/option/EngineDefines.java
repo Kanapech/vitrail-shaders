@@ -23,9 +23,12 @@ public final class EngineDefines {
 
 	/**
 	 * Kept as OptiFine's packed form, major times 10000 plus minor times 100 plus patch. It is
-	 * a Minecraft version rather than ours, because that is what packs compare against.
+	 * a Minecraft version rather than ours, because that is what packs compare against. It has to
+	 * track the game version this build targets: a stale one is no error but a quiet lie, and
+	 * packs that branch on it send their newest roads down the old ones; the block-breaking
+	 * overlay of Photon, which retargets itself at 260300, is one such.
 	 */
-	public static final int DEFAULT_MC_VERSION = 260200;
+	public static final int DEFAULT_MC_VERSION = 260300;
 
 	/**
 	 * The Iris release whose behaviour this engine mirrors, 1.11.2 on the 26.1 branch, in the
